@@ -54,21 +54,33 @@ public class HttpClient {
     private <T> T exchange(String url, Proxy proxy, HttpMethod httpMethod, Map<String, String> headers, Object request, Class<T> responseType) {
         Gson gson = new Gson();
         String body = gson.toJson(request);
+        InputStream content = null;
         try {
-            InputStream content = request == null ? null : new ByteArrayInputStream(body.getBytes(DEFAULT_CHARSET));
+            content = request == null ? null : new ByteArrayInputStream(body.getBytes(DEFAULT_CHARSET));
             String response = send(url, proxy, httpMethod, content, headers);
             return gson.fromJson(response, responseType);
         } catch (UnsupportedEncodingException e) {
             throw new HttpClientException(e.getMessage(), e);
+        } catch (IOException e) {
+            handleInterruptedException(e);
+            throw new HttpClientException(e.getMessage(), e);
+        } catch (RuntimeException e) {
+            handleInterruptedException(e);
+            throw e;
+        } finally {
+            closeQuietly(content);
         }
     }
 
-    private String send(String url, Proxy proxy, HttpMethod httpMethod, InputStream content, Map<String, String> headers) {
-        URLConnection raw;
+    private String send(String url, Proxy proxy, HttpMethod httpMethod, InputStream content, Map<String, String> headers) throws IOException {
+        URLConnection rawConnection = null;
         HttpsURLConnection conn = null;
         try {
-            raw = (null != proxy) ? new URL(url).openConnection(proxy) : new URL(url).openConnection();
-            conn = HttpsURLConnection.class.cast(raw);
+            rawConnection = (null != proxy) ? new URL(url).openConnection(proxy) : new URL(url).openConnection();
+            if (!(rawConnection instanceof HttpsURLConnection)) {
+                throw new HttpClientException("Connection is not an HttpsURLConnection: " + rawConnection.getClass().getName(), null);
+            }
+            conn = HttpsURLConnection.class.cast(rawConnection);
 
             conn.setSSLSocketFactory(socketFactory);
             conn.setRequestMethod(httpMethod.name());
@@ -84,11 +96,25 @@ public class HttpClient {
             }
 
             return new String(body(conn), Charset.forName("UTF-8"));
-        } catch (Exception e) {
-            throw new HttpClientException(e.getMessage(), e);
+        } catch (IOException e) {
+            handleInterruptedException(e);
+            throw e;
+        } catch (RuntimeException e) {
+            handleInterruptedException(e);
+            throw e;
         } finally {
             if (conn != null) {
-                conn.disconnect();
+                try {
+                    conn.disconnect();
+                } catch (RuntimeException ignored) {
+                }
+            } else if (rawConnection != null) {
+                if (rawConnection instanceof HttpURLConnection) {
+                    try {
+                        ((HttpURLConnection) rawConnection).disconnect();
+                    } catch (RuntimeException ignored) {
+                    }
+                }
             }
         }
     }
@@ -105,12 +131,12 @@ public class HttpClient {
     private void prepareRequestBody(HttpMethod httpMethod, InputStream content, HttpURLConnection conn) throws IOException {
         if (HttpMethod.isValidRequestFor(httpMethod)) {
             conn.setDoOutput(true);
-            final OutputStream output = conn.getOutputStream();
+            OutputStream output = null;
             try {
+                output = conn.getOutputStream();
                 prepareOutputStream(content, output);
             } finally {
-                output.close();
-                content.close();
+                closeQuietly(output);
             }
         }
     }
@@ -124,29 +150,46 @@ public class HttpClient {
     }
 
     private byte[] body(HttpURLConnection conn) throws IOException {
-        final InputStream input;
-        if (conn.getResponseCode() >= HttpURLConnection.HTTP_BAD_REQUEST) {
-            input = conn.getErrorStream();
-        } else {
-            input = conn.getInputStream();
+        InputStream input = null;
+        try {
+            if (conn.getResponseCode() >= HttpURLConnection.HTTP_BAD_REQUEST) {
+                input = conn.getErrorStream();
+            } else {
+                input = conn.getInputStream();
+            }
+            if (input == null) {
+                return new byte[0];
+            }
+            final byte[] buffer = new byte[8192];
+            final ByteArrayOutputStream output = new ByteArrayOutputStream();
+            for (int bytes = input.read(buffer); bytes != -1;
+                 bytes = input.read(buffer)) {
+                output.write(buffer, 0, bytes);
+            }
+            return output.toByteArray();
+        } finally {
+            closeQuietly(input);
         }
-        final byte[] body;
-        if (input == null) {
-            body = new byte[0];
-        } else {
-            try {
+    }
 
-                final byte[] buffer = new byte[8192];
-                final ByteArrayOutputStream output = new ByteArrayOutputStream();
-                for (int bytes = input.read(buffer); bytes != -1;
-                     bytes = input.read(buffer)) {
-                    output.write(buffer, 0, bytes);
-                }
-                body = output.toByteArray();
-            } finally {
-                input.close();
+    private static void closeQuietly(Closeable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (IOException ignored) {
+            } catch (RuntimeException ignored) {
             }
         }
-        return body;
+    }
+
+    private static void handleInterruptedException(Exception e) {
+        Throwable cause = e;
+        while (cause != null) {
+            if (cause instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            cause = cause.getCause();
+        }
     }
 }
